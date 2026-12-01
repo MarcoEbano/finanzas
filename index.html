@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#34465c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Mis finanzas</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1 id="titulo">Inicio</h1>
+  <div class="top-der"><span id="estado-mep" class="chip-mep"></span></div>
+</header>
+<main id="vista"></main>
+<button id="fab" class="fab" aria-label="Cargar movimiento">+</button>
+<nav class="nav">
+  <button data-v="inicio" class="act"><span>◉</span>Inicio</button>
+  <button data-v="calendario"><span>▦</span>Calendario</button>
+  <button data-v="movimientos"><span>≡</span>Movimientos</button>
+  <button data-v="tarjetas"><span>▭</span>Tarjetas</button>
+  <button data-v="ajustes"><span>⚙</span>Ajustes</button>
+</nav>
+<div id="modal" class="modal" hidden><div class="hoja" id="hoja"></div></div>
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
