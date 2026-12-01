@@ -407,17 +407,22 @@ function render() {
   document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('act', b.dataset.v === vista));
   $('#estado-mep').textContent = textoCabecera();
   const v = $('#vista');
-  if (!S.cuentas.length && vista !== 'ajustes') { v.innerHTML = pantallaBienvenida(); return; }
+  if (!S.cuentas.length && vista !== 'ajustes') { v.innerHTML = pantallaBienvenida(); enlazar(v); return; }
   v.innerHTML = ({ inicio: pInicio, calendario: pCalendario, movimientos: pMovimientos, tarjetas: pTarjetas, ajustes: pAjustes })[vista]();
   enlazar(v);
 }
 const acciones = {}; let nAcc = 0;
 function acc(fn) { const id = 'a' + (nAcc++); acciones[id] = fn; return `data-acc="${id}"`; }
-function enlazar(el) { el.querySelectorAll('[data-acc]').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); acciones[b.dataset.acc]?.(); })); }
+function enlazar(el) {
+  el.querySelectorAll('[data-acc]').forEach(b => b.addEventListener('click', e => { e.stopPropagation(); acciones[b.dataset.acc]?.(); }));
+  el.querySelectorAll('input[data-importar]').forEach(i => i.addEventListener('change', () => { if (i.files[0]) importarDe(i.files[0]); i.value = ''; }));
+}
+// Botón de importar: un selector de archivos real dentro de una etiqueta (funciona en todos los navegadores, también en el celu).
+const botonImportar = (texto, clase = 'btn') => `<label class="${clase}" style="display:inline-block;cursor:pointer">${texto}<input type="file" accept=".json,application/json" data-importar style="display:none"></label>`;
 
 function pantallaBienvenida() {
   return `<div class="card"><h2>Bienvenido</h2><p>Para empezar, importá tus datos iniciales (el archivo <b>datos-iniciales.json</b>) o cargá tus cuentas a mano desde Ajustes.</p>
-  <div class="btns"><button class="btn" ${acc(importarArchivo)}>Importar datos</button><button class="btn sec" ${acc(() => { vista = 'ajustes'; render(); })}>Ir a Ajustes</button></div></div>`;
+  <div class="btns">${botonImportar('Importar datos')}<button class="btn sec" ${acc(() => { vista = 'ajustes'; render(); })}>Ir a Ajustes</button></div></div>`;
 }
 
 function pInicio() {
@@ -685,7 +690,7 @@ function pAjustes() {
    ${SY.url ? `<div class="fila"><div class="izq"><div class="t">Conectado</div><div class="d">${esc(estadoSyncTxt || '')}${SY.pendiente ? ' · hay cambios sin subir' : ''}</div></div><button class="btn chico sec" ${acc(sincronizar)}>Sincronizar ahora</button><button class="btn chico peligro" ${acc(desconectarSync)}>Desconectar</button></div>`
     : `<div class="ayuda">Conectá la app con tu planilla para ver lo mismo en el celu y en la compu, y tener un respaldo en tu Drive.</div><div class="btns"><button class="btn" ${acc(modalSync)}>Conectar</button></div>`}</div>
   <div class="card"><h2>Respaldo</h2><div class="ayuda">Además de la planilla, podés bajarte una copia en un archivo cada tanto.</div>
-   <div class="btns"><button class="btn sec" ${acc(exportar)}>Descargar copia</button><button class="btn sec" ${acc(importarArchivo)}>Importar</button><button class="btn peligro" ${acc(borrarTodo)}>Borrar todo</button></div></div>`;
+   <div class="btns"><button class="btn sec" ${acc(exportar)}>Descargar copia</button>${botonImportar('Importar', 'btn sec')}<button class="btn peligro" ${acc(borrarTodo)}>Borrar todo</button></div></div>`;
 }
 const descFrec = r => r.frec === 'mensual' ? `mensual, día ${r.dia}` : r.frec === 'semanal' ? `cada ${DIAS[r.dow]}` : r.frec === 'quincenal' ? `cada 15 días (${DIAS[parse(r.ancla || hoy()).getDay()]})` : r.frec === 'anual' ? `${(r.meses || []).map(m => MESES[m - 1].slice(0, 3)).join(', ')}, día ${r.dia}` : `una vez, ${fFecha(r.fecha)}`;
 
@@ -953,18 +958,15 @@ function exportar() {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `mis-finanzas-${hoy()}.json`; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
-function importarArchivo() {
-  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json,application/json';
-  inp.onchange = async () => {
-    try {
-      const datos = JSON.parse(await inp.files[0].text());
-      if (!datos.cuentas) throw new Error('formato');
-      if (S.cuentas.length && !confirm('Esto reemplaza todos los datos actuales por los del archivo. ¿Seguir?')) return;
-      S = Object.assign(estadoVacio(), datos); S.config = Object.assign(estadoVacio().config, datos.config || {});
-      guardar(); vista = 'inicio'; render(); toast('Datos importados');
-    } catch (e) { toast('El archivo no es válido'); }
-  };
-  inp.click();
+async function importarDe(archivo) {
+  try {
+    const texto = (await archivo.text()).replace(/^﻿/, '');
+    const datos = JSON.parse(texto);
+    if (!datos.cuentas) throw new Error('formato');
+    if (S.cuentas.length && !confirm('Esto reemplaza todos los datos actuales por los del archivo. ¿Seguir?')) return;
+    S = Object.assign(estadoVacio(), datos); S.config = Object.assign(estadoVacio().config, datos.config || {});
+    guardar(); vista = 'inicio'; render(); toast('Datos importados');
+  } catch (e) { toast('No se pudo leer el archivo. Elegí datos-iniciales.json o una copia descargada desde la app.'); }
 }
 function borrarTodo() { if (confirm('¿Borrar todos los datos de este navegador? Si no bajaste una copia, se pierden.')) { S = estadoVacio(); guardar(); render(); } }
 
