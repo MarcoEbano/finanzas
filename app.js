@@ -113,10 +113,11 @@ async function sincronizar() {
       SY.ultima = rem.updatedAt;
       if (!SY.pendiente) SY.base = JSON.stringify(S);
     }
+    if (rem.parches && rem.parches.length) aplicarParches(rem.parches);
     if (SY.pendiente || !rem.updatedAt) {
-      let res = await llamar('guardar', { datos: S, base: SY.ultima || '' });
-      if (res.conflicto) { S = fusionar(S, res.datos || {}); res = await llamar('guardar', { datos: S, base: res.updatedAt }); }
-      if (res.ok) { SY.ultima = res.updatedAt; SY.pendiente = false; SY.base = JSON.stringify(S); }
+      let res = await llamar('guardar', { datos: S, base: SY.ultima || '', parchesAplicados: SY.parchesPend || [] });
+      if (res.conflicto) { S = fusionar(S, res.datos || {}); if (res.parches) aplicarParches(res.parches); res = await llamar('guardar', { datos: S, base: res.updatedAt, parchesAplicados: SY.parchesPend || [] }); }
+      if (res.ok) { SY.ultima = res.updatedAt; SY.pendiente = false; SY.base = JSON.stringify(S); SY.parchesHechos = (SY.parchesHechos || []).concat(SY.parchesPend || []).slice(-1000); SY.parchesPend = []; }
     }
     guardarLocal(); guardarSync(); render();
     estadoSync(SY.pendiente ? '⏳ pendiente' : '☁ ok');
@@ -126,6 +127,26 @@ async function sincronizar() {
     subiendo = false;
     if (otraVez) { otraVez = false; programarSubida(); }
   }
+}
+// Correcciones que deja Claude en la planilla (pestaña "parches"). Cada una se aplica una sola vez.
+// Operaciones: borrar {col,id} · cambiar {col,id,set} · agregar {col,item} · hecho {key,mov} · config {set}
+function aplicarParches(lista) {
+  const ya = new Set([...(SY.parchesHechos || []), ...(SY.parchesPend || [])]);
+  const nuevos = lista.filter(p => !ya.has(p.id));
+  if (!nuevos.length) return;
+  for (const p of nuevos) {
+    const o = p.op || {}, col = S[o.col];
+    try {
+      if (o.op === 'borrar' && col) { S[o.col] = col.filter(x => x.id !== o.id); for (const k in S.hechos) if (S.hechos[k] === o.id) delete S.hechos[k]; }
+      else if (o.op === 'cambiar' && col) { const x = col.find(x => x.id === o.id); if (x) Object.assign(x, o.set || {}); }
+      else if (o.op === 'agregar' && col && o.item) { if (!col.some(x => x.id === o.item.id)) col.push(Object.assign({ creado: Date.now() }, o.item)); }
+      else if (o.op === 'hecho') { if (o.mov) S.hechos[o.key] = o.mov; else delete S.hechos[o.key]; }
+      else if (o.op === 'config') Object.assign(S.config, o.set || {});
+    } catch (e) { }
+    SY.parchesPend = (SY.parchesPend || []).concat(p.id);
+  }
+  guardar();
+  setTimeout(() => toast(`Claude aplicó ${nuevos.length} ${nuevos.length === 1 ? 'corrección' : 'correcciones'}`), 300);
 }
 function modalSync() {
   formulario({
@@ -147,7 +168,7 @@ function modalSync() {
 function desconectarSync() { if (confirm('¿Desconectar este dispositivo de la planilla? Los datos quedan en los dos lados.')) { SY = {}; guardarSync(); estadoSync(''); render(); } }
 const cuenta = id => S.cuentas.find(c => c.id === id);
 const tarjeta = id => S.tarjetas.find(t => t.id === id);
-const nombreMedio = m => m.cuenta ? (cuenta(m.cuenta)?.nombre || '¿cuenta?') : m.tarjeta ? (tarjeta(m.tarjeta)?.nombre || '¿tarjeta?') : '';
+const nombreMedio = m => m.pagoNovia ? 'Pagó mi novia' + (m.saldadoNovia ? ' (saldado)' : '') : m.cuenta ? (cuenta(m.cuenta)?.nombre || '¿cuenta?') : m.tarjeta ? (tarjeta(m.tarjeta)?.nombre || '¿tarjeta?') : '';
 const mep = () => S.config.mep || 1500;
 const enPesos = (monto, moneda) => moneda === 'USD' ? monto * mep() : monto;
 
@@ -156,6 +177,7 @@ function saldoCuenta(c) {
   let s = c.saldo || 0;
   for (const m of S.movs) {
     if (!(m.fecha >= (c.saldoFecha || '0000') && (m.creado || 0) > (c.saldoTs || 0))) continue;
+    if (m.fecha > hoy()) continue; // con fecha futura: todavía no salió de la cuenta (lo cuenta la proyección)
     if (m.tipo === 'ingreso' && m.cuenta === c.id) s += m.monto;
     else if (m.tipo === 'gasto' && m.cuenta === c.id) s -= m.monto;
     else if (m.tipo === 'pagoTarjeta' && m.cuenta === c.id) s -= m.monto;
@@ -207,7 +229,7 @@ function ciclo(t, k) {
     clave: k,
     cierre: c.cierre || fechaEnMes(k, Number(t.cierreDia) || 24),
     vto: c.vto || fechaEnMes(t.vtoMismoMes ? k : sumarMeses(k, 1), Number(t.vtoDia) || 3),
-    total: c.total, totalUSD: c.totalUSD, minimo: c.minimo, mama: c.mama, pareja: c.pareja, cargado: c.total != null
+    total: c.total, totalUSD: c.totalUSD, minimo: c.minimo, mama: c.mama, pareja: c.pareja, noPagar: c.noPagar || 0, cargado: c.total != null
   };
 }
 function claveDeCompra(t, fecha) {
@@ -256,7 +278,7 @@ function resumen(t, k) {
   const pagadoUSD = pagos.filter(p => p.moneda === 'USD').reduce((a, p) => a + (p.montoUSD ?? p.monto), 0);
   const mama = c.mama != null ? c.mama : cargos.filter(x => x.quien === 'mama').reduce((a, x) => a + enPesos(x.monto, x.moneda), 0);
   const pareja = c.pareja != null ? c.pareja : cargos.filter(x => x.quien === 'pareja').reduce((a, x) => a + enPesos(x.monto, x.moneda) * (1 - (x.miParte ?? .5)), 0);
-  return { ...c, tarjeta: t, cargos, pagos, total, totalUSD, pagadoARS, pagadoUSD, faltaARS: Math.max(0, total - pagadoARS), faltaUSD: Math.max(0, totalUSD - pagadoUSD), mama, pareja, estimado: !c.cargado };
+  return { ...c, tarjeta: t, cargos, pagos, total, totalUSD, pagadoARS, pagadoUSD, faltaARS: Math.max(0, total - pagadoARS - (c.noPagar || 0)), faltaUSD: Math.max(0, totalUSD - pagadoUSD), mama, pareja, estimado: !c.cargado };
 }
 // Resúmenes que todavía hay que pagar (o que vencen desde hoy).
 function resumenesPendientes(t, hastaFecha) {
@@ -292,6 +314,17 @@ function eventos(dias, escenario) {
       }
       if (r.tipo === 'gasto' && r.quien === 'mama') ev.push({ fecha: atrasado ? h : f, monto: enPesos(monto, r.moneda), desc: `Te lo devuelve tu mamá: ${r.nombre}`, tipo: 'reintegro' });
     }
+  }
+  // Lo que le debés a tu novia por gastos que pagó ella (se cuenta como pago pendiente hoy)
+  const dn = deudaNovia();
+  if (dn > 0) ev.push({ fecha: h, monto: -dn, desc: 'Le debés a tu novia (gastos que pagó ella)', tipo: 'pago' });
+  // Movimientos ya cargados con fecha futura (por ejemplo, un pago que vas a hacer el 26/01)
+  for (const m of S.movs) {
+    if (m.fecha <= h || m.fecha > fin || m.tarjeta || m.historico) continue;
+    const c = m.cuenta ? cuenta(m.cuenta) : null;
+    if (c && (c.moneda === 'USD' || c.tipo === 'inversion')) continue;
+    if (m.tipo === 'gasto' || m.tipo === 'ingreso') ev.push({ fecha: m.fecha, monto: (m.tipo === 'ingreso' ? 1 : -1) * enPesos(m.monto, m.moneda), desc: m.nota || m.cat || m.origen, tipo: m.tipo === 'ingreso' ? 'cobro' : 'pago' });
+    if (m.tipo === 'gasto' && S.config.parejaReintegra && m.quien === 'pareja') ev.push({ fecha: m.fecha, monto: enPesos(m.monto, m.moneda) * (1 - (m.miParte ?? .5)), desc: `Parte de tu pareja: ${m.nota || m.cat}`, tipo: 'reintegro' });
   }
   // Resúmenes de tarjeta
   for (const t of S.tarjetas) {
@@ -349,6 +382,8 @@ function libreParaGastar() {
 /* ============ Avisos ============ */
 function avisos() {
   const out = [], h = hoy(), lim = addDias(h, S.config.diasAviso);
+  const dn = deudaNovia();
+  if (dn > 0) out.push({ cls: 'ambar', html: `<b>Le debés a tu novia ${$$(dn)}</b>: tu parte de ${pendientesNovia().length} ${pendientesNovia().length === 1 ? 'gasto que pagó ella' : 'gastos que pagó ella'}.`, btn: 'Ya se lo pagué', act: modalPagarNovia });
   const ultRev = S.config.ultimaRevision;
   if (!ultRev || diasEntre(ultRev, h) >= 7) out.push({ cls: 'azul', html: `<b>Revisión semanal</b>${ultRev ? ` (la última fue el ${fFecha(ultRev)})` : ''}: cargá los consumos de tarjeta y de efectivo que falten, los turnos de Uber, las tartas, los pedidos confirmados y ajustá los saldos.`, btn: 'Hecha', act: () => { S.config.ultimaRevision = h; guardar(); render(); toast('Revisión anotada'); } });
   for (const t of S.tarjetas) for (const r of resumenesPendientes(t, addDias(h, S.config.diasAviso + 4))) {
@@ -385,6 +420,8 @@ function cobrarReintegro(clave, monto, t, origen) {
 }
 function marcarPagado(ev) {
   const r = ev.rec, monto = Math.abs(ev.monto);
+  // Evita marcar por error el de la semana que viene (así se duplicó el peluquero)
+  if (ev.fechaReal > addDias(hoy(), 1) && !confirm(`Este pago es del ${fDia(ev.fechaReal)}, todavía no llegó. ¿Ya lo pagaste por adelantado?`)) return;
   formulario({
     titulo: `Pagar: ${r.nombre}`,
     campos: [
@@ -468,17 +505,17 @@ function cardMetas() {
   const porHora = s.horas ? s.ganado / s.horas : null;
   const netoSemana = s.ganado - s.horas * (c.costoHoraAuto || 0);
   return `<div class="card"><h2>Metas de la semana <span class="acc">${fCorta(s.desde)} al ${fCorta(s.hasta)}</span></h2>
-   <div class="fila" style="display:block"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><div class="t">Uber</div><div class="d">${fHoras(s.horas)} de ${c.metaUberHoras} h${s.ganado ? ` · ${$$(s.ganado)}${porHora ? ` (${$$(porHora)}/h)` : ''}` : ''}</div></div><button class="btn chico" ${acc(() => modalTurno())}>+ Turno</button></div>
+   <div class="fila" style="display:block"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><div class="t">AUTO</div><div class="d">Uber, Cabify y fletes · ${fHoras(s.horas)} de ${c.metaUberHoras} h${s.ganado ? ` · ${$$(s.ganado)}${porHora ? ` (${$$(porHora)}/h)` : ''}` : ''}</div></div><button class="btn chico" ${acc(() => modalTurno())}>+ Turno</button></div>
     ${barraMeta(s.horas, c.metaUberHoras)}
     <div class="d" style="margin-top:4px">${faltaH > 0 ? `Faltan ${fHoras(faltaH)} en ${diasRestantes} ${diasRestantes === 1 ? 'día' : 'días'} (unas ${fHoras(faltaH / diasRestantes)} por día).` : 'Meta cumplida.'}${s.ganado ? ` Neto estimado: ${$$(netoSemana)}.` : ''}</div></div>
-   <div class="fila" style="display:block"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><div class="t">Tartas ÉBANO</div><div class="d">${s.tartas} de ${c.metaTartas}</div></div><button class="btn chico" ${acc(() => modalTartas())}>+ Tartas</button></div>
+   <div class="fila" style="display:block"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><div class="t">ÉBANO</div><div class="d">${s.tartas} de ${c.metaTartas} tartas</div></div><button class="btn chico" ${acc(() => modalTartas())}>+ Tartas</button></div>
     ${barraMeta(s.tartas, c.metaTartas)}
     <div class="d" style="margin-top:4px">${faltaT > 0 ? `Faltan ${faltaT} ${faltaT === 1 ? 'tarta' : 'tartas'} esta semana.` : 'Meta cumplida.'}</div></div>
    ${s.turnos.length || s.listaTartas.length ? `<div class="d" style="margin-top:6px">${[...s.turnos.map(t => ({ f: t.fecha, txt: `${t.plataforma || 'Uber'} ${fHoras(t.horas)}${t.ganado ? ' · ' + $$(t.ganado) : ''}`, ed: () => modalTurno(t) })), ...s.listaTartas.map(t => ({ f: t.fecha, txt: `${t.cantidad} ${Number(t.cantidad) === 1 ? 'tarta' : 'tartas'}${t.nota ? ' · ' + t.nota : ''}`, ed: () => modalTartas(t) }))].sort((a, b) => a.f.localeCompare(b.f)).map(x => `<span class="tag" style="cursor:pointer;margin:2px 4px 2px 0" ${acc(x.ed)}>${DIAS[parse(x.f).getDay()].slice(0, 3)} ${esc(x.txt)}</span>`).join('')}</div>` : ''}
   </div>`;
 }
 function cardRendimiento() {
-  const tur = S.turnos.filter(t => t.horas > 0 && t.ganado > 0);
+  const tur = S.turnos.filter(t => t.horas > 0 && t.ganado > 0 && t.plataforma !== 'Fletes'); // los fletes son por encargo: no sirven para elegir días
   if (tur.length < 3) return '';
   const por = Array.from({ length: 7 }, () => ({ h: 0, g: 0, n: 0 }));
   for (const t of tur) { const d = parse(t.fecha).getDay(); por[d].h += t.horas; por[d].g += t.ganado; por[d].n++; }
@@ -486,7 +523,7 @@ function cardRendimiento() {
   const mejor = orden.reduce((a, d) => (por[d].g / por[d].h > por[a].g / por[a].h ? d : a), orden[0]);
   const totH = tur.reduce((a, t) => a + t.horas, 0), totG = tur.reduce((a, t) => a + t.ganado, 0);
   const costo = S.config.costoHoraAuto || 0;
-  return `<div class="card"><h2>Cuánto rinde cada día en Uber</h2>
+  return `<div class="card"><h2>Cuánto rinde cada día (Uber y Cabify)</h2>
    <div class="sub">Promedio general: ${$$(totG / totH)} por hora (neto ~${$$(totG / totH - costo)}), con ${tur.length} días cargados.</div>
    <table class="t" style="margin-top:6px"><tr><th>Día</th><th class="r">Días</th><th class="r">Horas</th><th class="r">Por hora</th><th class="r">Neto/h</th></tr>
    ${orden.map(d => { const x = por[d], ph = x.g / x.h; return `<tr${d === mejor ? ' style="font-weight:600"' : ''}><td>${DIAS[d]}</td><td class="r">${x.n}</td><td class="r">${x.h.toFixed(1)}</td><td class="r num">${$$(ph)}</td><td class="r num">${$$(ph - costo)}</td></tr>`; }).join('')}</table>
@@ -497,12 +534,12 @@ function modalTurno(t) {
   formulario({
     titulo: nuevo ? 'Turno de auto' : 'Editar turno',
     campos: [
-      { k: 'plataforma', tipo: 'chips', v: t.plataforma || 'Uber', ops: [['Uber', 'Uber'], ['Cabify', 'Cabify']] },
+      { k: 'plataforma', tipo: 'chips', v: t.plataforma || 'Uber', ops: [['Uber', 'Uber'], ['Cabify', 'Cabify'], ['Fletes', 'Flete']] },
       { k: 'horas', l: 'Horas conectado', v: t.horas ? fHoras(t.horas).replace(' h ', ':').replace(' m', '') : '', ayuda: 'Como aparece en la app: por ejemplo 5:30 o 5h30.' },
       { k: 'ganado', l: 'Ganado ese día (lo que dice la app)', tipo: 'monto', v: t.ganado || '' },
       { k: 'fecha', l: 'Fecha', tipo: 'date', v: t.fecha }
     ],
-    extra: '<div class="ayuda">Esto mide horas y rendimiento. La plata entra cuando Uber te paga: cargala como ingreso ese día.</div>',
+    extra: '<div class="ayuda">Esto mide horas y rendimiento. La plata cargala como ingreso el día que te la pagan (Uber y Cabify pagan por semana).</div>',
     ok: v => { const horas = leerHoras(v.horas); if (!horas) { toast('Poné las horas'); return false; } Object.assign(t, { plataforma: v.plataforma, horas, ganado: numero(v.ganado), fecha: v.fecha }); if (nuevo) { t.id = uid(); S.turnos.push(t); } guardar(); toast('Turno guardado'); },
     borrar: nuevo ? null : () => { S.turnos = S.turnos.filter(x => x.id !== t.id); guardar(); }
   });
@@ -558,7 +595,6 @@ function gastosDelMes(k) {
   for (const m of S.movs) {
     if (m.tipo !== 'gasto' || claveMes(m.fecha) !== k) continue;
     if (m.cicloInicio && (Number(m.cuotas) || 1) > 1 && m.fecha < S.config.inicio) continue; // cuotas viejas importadas
-    if (m.tarjeta && m.historico) continue;
     const parte = m.quien === 'mama' ? 0 : (m.miParte ?? 1);
     out[m.cat || 'Otros'] = (out[m.cat || 'Otros'] || 0) + enPesos(m.monto, m.moneda) * parte;
   }
@@ -629,7 +665,7 @@ function pMovimientos() {
   for (const m of lista) {
     if (m.fecha !== dia) { dia = m.fecha; h += `<h2 style="margin-top:10px">${fDia(dia)}</h2>`; }
     const tags = (m.quien === 'mama' ? '<span class="tag mama">mamá</span>' : m.quien === 'pareja' ? '<span class="tag pareja">½ pareja</span>' : '') + (m.cuotas > 1 ? `<span class="tag">${m.cuotas} cuotas</span>` : '');
-    const desc = m.tipo === 'ingreso' ? (m.origen || 'Ingreso') : m.tipo === 'pagoTarjeta' ? `Pago ${tarjeta(m.tarjeta)?.nombre || 'tarjeta'}` : m.tipo === 'transferencia' ? `Transferencia a ${cuenta(m.destino)?.nombre || ''}` : (m.cat || 'Gasto');
+    const desc = m.tipo === 'ingreso' ? (m.origen || 'Ingreso') : m.tipo === 'pagoTarjeta' ? `Pago ${tarjeta(m.tarjeta)?.nombre || 'tarjeta'}` : m.tipo === 'transferencia' ? (m.destino ? `Transferencia a ${cuenta(m.destino)?.nombre || ''}` : 'Pago a otra persona') : (m.cat || 'Gasto');
     const signo = m.tipo === 'ingreso' ? 1 : -1;
     h += `<div class="fila click" ${acc(() => editarMov(m))}><div class="izq"><div class="t">${esc(desc)}${tags}</div><div class="d">${esc([m.nota, nombreMedio(m)].filter(Boolean).join(' · '))}</div></div><div class="num ${signo > 0 ? 'pos' : ''}">${m.moneda === 'USD' ? (signo < 0 ? '-' : '') + us(m.monto) : $$(signo * m.monto)}</div></div>`;
   }
@@ -656,6 +692,7 @@ function pTarjetas() {
      ${pend.map(r => `<div class="fila"><div class="izq"><div class="t">Resumen ${r.estimado ? '<span class="tag">estimado</span>' : ''}${r.vto < hoy() && r.faltaARS > 1 ? '<span class="tag venc">vencido</span>' : ''}</div>
        <div class="d">Cierre ${fFecha(r.cierre)} · vence ${fFecha(r.vto)}${r.minimo ? ` · mínimo ${$$(r.minimo)}` : ''}</div>
        <div class="d">Total ${$$(r.total)}${r.totalUSD ? ' + ' + us(r.totalUSD) : ''} · pagado ${$$(r.pagadoARS)}${r.pagadoUSD ? ' + ' + us(r.pagadoUSD) : ''}</div>
+       ${r.noPagar > 0 ? `<div class="d">Sin pagar a propósito: ${$$(r.noPagar)} (se acredita el mes que viene)</div>` : ''}
        ${r.mama > 0 ? `<div class="d">Parte de tu mamá: ${$$(r.mama)} ${S.cobros['mama|' + t.id + '|' + r.clave] ? '(ya te la pasó)' : '(pendiente)'}</div>` : ''}</div>
        <div style="text-align:right"><div class="num medio">${$$(r.faltaARS)}</div>${r.faltaUSD > .009 ? `<div class="num">+ ${us(r.faltaUSD)}</div>` : ''}<button class="btn chico" style="margin-top:4px" ${acc(() => modalPagoTarjeta(r))}>Registrar pago</button></div></div>`).join('') || '<div class="vacio">Sin resúmenes pendientes.</div>'}
      <h2 style="margin-top:14px">Próximos resúmenes</h2>
@@ -724,14 +761,36 @@ function campoHTML(c) {
   else inner = `<input name="${c.k}" type="${c.tipo || 'text'}" value="${esc(v)}" ${c.tipo === 'number' ? 'step="any" inputmode="decimal"' : ''} autocomplete="off">`;
   return `<div class="campo" data-campo="${c.k}">${c.l ? `<label>${esc(c.l)}</label>` : ''}${inner}${c.ayuda ? `<div class="ayuda">${esc(c.ayuda)}</div>` : ''}</div>`;
 }
-const opsMedios = () => [...S.cuentas.map(c => ['c:' + c.id, c.nombre]), ...S.tarjetas.map(t => ['t:' + t.id, t.nombre]), ['', 'Efectivo (sin cuenta)']];
-const medioDe = s => s?.startsWith('c:') ? { cuenta: s.slice(2), tarjeta: null } : s?.startsWith('t:') ? { tarjeta: s.slice(2), cuenta: null } : { cuenta: null, tarjeta: null };
+const opsMedios = (conNovia = false) => [...S.cuentas.map(c => ['c:' + c.id, c.nombre]), ...S.tarjetas.map(t => ['t:' + t.id, t.nombre]), ...(conNovia ? [['n:novia', 'Lo pagó mi novia']] : []), ['', 'Efectivo (sin cuenta)']];
+const medioDe = s => s?.startsWith('c:') ? { cuenta: s.slice(2), tarjeta: null } : s?.startsWith('t:') ? { tarjeta: s.slice(2), cuenta: null } : s === 'n:novia' ? { cuenta: null, tarjeta: null, pagoNovia: true } : { cuenta: null, tarjeta: null };
+
+/* --- Gastos que pagó la novia: tu parte queda como deuda con ella hasta que se la pagás --- */
+const parteMia = m => m.quien === 'mama' ? 0 : (m.miParte ?? 1);
+const pendientesNovia = () => S.movs.filter(m => m.tipo === 'gasto' && m.pagoNovia && !m.saldadoNovia);
+const deudaNovia = () => pendientesNovia().reduce((a, m) => a + enPesos(m.monto, m.moneda) * parteMia(m), 0);
+function modalPagarNovia() {
+  const lista = pendientesNovia(), total = deudaNovia();
+  formulario({
+    titulo: 'Pagarle a tu novia',
+    campos: [
+      { k: 'monto', l: 'Monto que le pagaste', tipo: 'monto', v: Math.round(total) },
+      { k: 'cuenta', l: 'Desde', tipo: 'select', v: S.cuentas[0]?.id, ops: S.cuentas.map(c => [c.id, c.nombre]) },
+      { k: 'fecha', l: 'Fecha', tipo: 'date', v: hoy() }
+    ],
+    extra: `<div class="ayuda">Tu parte de ${lista.length} ${lista.length === 1 ? 'gasto que pagó ella' : 'gastos que pagó ella'}: ${$$(total)}. Al guardar quedan saldados. Si arreglan por Tricount, poné lo que le transferiste.</div>`,
+    ok: v => {
+      const n = numero(v.monto); if (!n) { toast('Falta el monto'); return false; }
+      nuevoMov({ tipo: 'transferencia', fecha: v.fecha, monto: n, moneda: 'ARS', cuenta: v.cuenta, destino: null, nota: 'Pago a mi novia (gastos que pagó ella)' });
+      lista.forEach(m => m.saldadoNovia = v.fecha); guardar(); toast('Listo, saldado');
+    }
+  });
+}
 
 /* --- Cargar / editar movimiento --- */
 function nuevoMovimiento(tipo = 'gasto') { editarMov({ tipo, fecha: hoy(), moneda: 'ARS' }, true); }
 function editarMov(m, nuevo = false) {
   if (m.tipo === 'pagoTarjeta') return modalPagoTarjeta(resumen(tarjeta(m.tarjeta), m.ciclo), m);
-  const medioV = m.cuenta ? 'c:' + m.cuenta : m.tarjeta ? 't:' + m.tarjeta : (nuevo ? 'c:' + (S.cuentas[0]?.id || '') : '');
+  const medioV = m.pagoNovia ? 'n:novia' : m.cuenta ? 'c:' + m.cuenta : m.tarjeta ? 't:' + m.tarjeta : (nuevo ? 'c:' + (S.cuentas[0]?.id || '') : '');
   formulario({
     titulo: nuevo ? 'Nuevo movimiento' : 'Editar movimiento',
     campos: [
@@ -740,7 +799,7 @@ function editarMov(m, nuevo = false) {
       { k: 'moneda', tipo: 'chips', v: m.moneda || 'ARS', ops: [['ARS', 'Pesos'], ['USD', 'Dólares']] },
       { k: 'cat', l: 'Categoría', tipo: 'chips', v: m.cat || '', ops: CATS.map(c => [c, c]), si: v => v.tipo === 'gasto' },
       { k: 'origen', l: 'De dónde viene', tipo: 'chips', v: m.origen || '', ops: ORIGENES.map(c => [c, c]), si: v => v.tipo === 'ingreso' },
-      { k: 'medio', l: 'Cuenta o tarjeta', tipo: 'select', v: medioV, ops: opsMedios() },
+      { k: 'medio', l: 'Cuenta o tarjeta', tipo: 'select', v: medioV, ops: opsMedios(true), ayuda: '"Lo pagó mi novia": no sale de tus cuentas; tu parte queda como deuda con ella hasta que se la pagás.' },
       { k: 'destino', l: 'Hacia', tipo: 'select', v: m.destino || '', ops: S.cuentas.map(c => [c.id, c.nombre]), si: v => v.tipo === 'transferencia' },
       { k: 'cuotas', l: 'Cuotas', tipo: 'number', v: m.cuotas || 1, si: v => v.tipo === 'gasto' && v.medio?.startsWith('t:'), ayuda: 'El monto es el total de la compra. La app reparte las cuotas en cada resumen.' },
       { k: 'quien', l: '¿De quién es el gasto?', tipo: 'chips', v: m.quien || '', ops: [['', 'Mío'], ['pareja', 'Mitad con mi pareja'], ['mama', 'Lo paga mi mamá']], si: v => v.tipo === 'gasto' },
@@ -752,11 +811,29 @@ function editarMov(m, nuevo = false) {
       if (!monto) { toast('Falta el monto'); return false; }
       if (v.tipo === 'gasto' && !v.cat) { toast('Elegí una categoría'); return false; }
       const md = medioDe(v.medio);
-      const datos = { tipo: v.tipo, monto, moneda: v.moneda, fecha: v.fecha, nota: v.nota.trim(), cuenta: md.cuenta, tarjeta: v.tipo === 'gasto' ? md.tarjeta : null };
+      if (md.pagoNovia && v.tipo !== 'gasto') { toast('"Lo pagó mi novia" es solo para gastos'); return false; }
+      const datos = { tipo: v.tipo, monto, moneda: v.moneda, fecha: v.fecha, nota: v.nota.trim(), cuenta: md.cuenta, tarjeta: v.tipo === 'gasto' ? md.tarjeta : null, pagoNovia: !!md.pagoNovia };
       if (v.tipo === 'gasto') Object.assign(datos, { cat: v.cat, quien: v.quien || null, miParte: v.quien === 'pareja' ? .5 : v.quien === 'mama' ? 0 : 1, cuotas: md.tarjeta ? Math.max(1, Math.round(numero(v.cuotas))) : 1 });
       if (v.tipo === 'ingreso') datos.origen = v.origen || 'Otro';
       if (v.tipo === 'transferencia') { datos.destino = v.destino; if (!md.cuenta) { toast('Elegí la cuenta de origen'); return false; } }
-      if (nuevo) { nuevoMov(datos); toast('Guardado'); } else { Object.assign(m, datos); guardar(); toast('Actualizado'); }
+      if (nuevo) {
+        // 1) ¿Es el pago de un gasto fijo que todavía no marcaste? Se vincula en lugar de duplicarlo.
+        if (v.tipo === 'gasto' && !md.tarjeta) {
+          const desde = addDias(datos.fecha, -4), hasta = addDias(datos.fecha, 4);
+          for (const r of S.recs) {
+            if (r.tipo !== 'gasto' || r.tarjeta || r.activo === false || Math.abs(r.monto - monto) > Math.max(1, r.monto * 0.02)) continue;
+            const f = ocurrencias(r, desde, hasta).find(f => !S.hechos[claveHecho(r, f)]);
+            if (f && confirm(`¿Esto es el pago de "${r.nombre}" del ${fFecha(f)}? Si tocás Aceptar, lo marco como pagado en lugar de cargar un gasto aparte.`)) {
+              Object.assign(datos, { recId: r.id, cat: r.cat || datos.cat, quien: r.quien || datos.quien, miParte: r.miParte ?? datos.miParte });
+              const mv = nuevoMov(datos); S.hechos[claveHecho(r, f)] = mv.id; guardar(); toast(`Marcado como pagado: ${r.nombre}`); return;
+            }
+          }
+        }
+        // 2) ¿Ya hay uno igual (mismo monto, misma cuenta o tarjeta, un día antes o después)?
+        const igual = S.movs.find(x => x.tipo === datos.tipo && Math.abs(x.monto - monto) < 1 && (x.cuenta || null) === (datos.cuenta || null) && (x.tarjeta || null) === (datos.tarjeta || null) && Math.abs(diasEntre(x.fecha, datos.fecha)) <= 1);
+        if (igual && !confirm(`Ya hay un movimiento igual: ${igual.nota || igual.cat || igual.origen || ''} de ${$$(igual.monto)} el ${fFecha(igual.fecha)}. ¿Lo cargo igual?`)) return false;
+        nuevoMov(datos); toast('Guardado');
+      } else { Object.assign(m, datos); guardar(); toast('Actualizado'); }
     },
     borrar: nuevo ? null : () => { S.movs = S.movs.filter(x => x.id !== m.id); for (const k in S.hechos) if (S.hechos[k] === m.id) delete S.hechos[k]; guardar(); }
   });
@@ -796,6 +873,7 @@ function modalResumen(t, k) {
       { k: 'totalUSD', l: 'Total en dólares', tipo: 'number', v: c.totalUSD ?? '' },
       { k: 'minimo', l: 'Pago mínimo', tipo: 'monto', v: c.minimo ?? '' },
       { k: 'mama', l: 'Parte de tu mamá (en pesos)', tipo: 'monto', v: c.mama ?? '', ayuda: 'Sus consumos más lo que le pagás vos con esta tarjeta (por ejemplo, LaCaja). Vacío = la app lo calcula.' },
+      { k: 'noPagar', l: 'Pesos que no vas a pagar (se acreditan el mes que viene)', tipo: 'monto', v: c.noPagar || '', ayuda: 'Por ejemplo, la percepción del 30% cuando pagás los dólares con dólares. Ojo: el IVA y los IIBB no se devuelven; si no los pagás, pasan al resumen siguiente con interés.' },
       { k: 'proxCierre', l: 'Próximo cierre', tipo: 'date', v: ciclo(t, sumarMeses(k, 1)).cierre },
       { k: 'proxVto', l: 'Próximo vencimiento', tipo: 'date', v: ciclo(t, sumarMeses(k, 1)).vto }
     ],
@@ -803,7 +881,7 @@ function modalResumen(t, k) {
     ok: v => {
       const kk = claveMes(v.cierre); t.ciclos = t.ciclos || {};
       if (kk !== k) delete t.ciclos[k];
-      t.ciclos[kk] = { cierre: v.cierre, vto: v.vto, total: v.total === '' ? null : numero(v.total), totalUSD: numero(v.totalUSD), minimo: numero(v.minimo) || null, mama: v.mama === '' ? null : numero(v.mama) };
+      t.ciclos[kk] = { cierre: v.cierre, vto: v.vto, total: v.total === '' ? null : numero(v.total), totalUSD: numero(v.totalUSD), minimo: numero(v.minimo) || null, mama: v.mama === '' ? null : numero(v.mama), noPagar: numero(v.noPagar) || 0 };
       if (t.ciclos[kk].total == null) delete t.ciclos[kk].total;
       const kp = sumarMeses(kk, 1); t.ciclos[kp] = Object.assign(t.ciclos[kp] || {}, { cierre: v.proxCierre, vto: v.proxVto });
       guardar(); toast('Resumen guardado');
@@ -918,8 +996,8 @@ function modalConfig() {
       { k: 'diasAviso', l: 'Avisar vencimientos con cuántos días', tipo: 'number', v: c.diasAviso },
       { k: 'inflacion', l: 'Inflación mensual estimada (%)', tipo: 'number', v: c.inflacion, ayuda: 'Se aplica a los gastos fijos en la proyección. Más adelante la traemos del INDEC.' },
       { k: 'impUSD', l: 'Impuestos en pesos sobre consumos en dólares pagados en dólares (%)', tipo: 'number', v: c.impUSD, ayuda: 'IVA 21% + IIBB 2% = 23%. Solo para estimar resúmenes.' },
-      { k: 'metaUberHoras', l: 'Meta semanal de horas de Uber', tipo: 'number', v: c.metaUberHoras },
-      { k: 'metaTartas', l: 'Meta semanal de tartas', tipo: 'number', v: c.metaTartas },
+      { k: 'metaUberHoras', l: 'Meta semanal de horas de AUTO (Uber, Cabify y fletes)', tipo: 'number', v: c.metaUberHoras },
+      { k: 'metaTartas', l: 'Meta semanal de tartas de ÉBANO', tipo: 'number', v: c.metaTartas },
       { k: 'costoHoraAuto', l: 'Costo del auto por hora de Uber (GNC y desgaste)', tipo: 'monto', v: c.costoHoraAuto, ayuda: 'Hoy: GNC a $800 el m³, unos 22 km por hora, más desgaste.' },
       { k: 'parejaReintegra', tipo: 'check', txt: 'Contar la parte de mi pareja como plata que vuelve', v: c.parejaReintegra },
       { k: 'inicio', l: 'Fecha de inicio de la app', tipo: 'date', v: c.inicio }
