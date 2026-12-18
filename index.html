@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#34465c">
+<meta name="theme-color" content="#f7f7f5">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Mis finanzas</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -11,19 +11,20 @@
 <link rel="apple-touch-icon" href="icon-512.png">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body data-vista="inicio">
 <header class="top">
   <h1 id="titulo">Inicio</h1>
-  <div class="top-der"><span id="estado-mep" class="chip-mep"></span></div>
+  <div class="top-der"><span id="estado-mep" class="chip-mep"></span>
+    <button id="btn-ajustes" class="ico" data-v="ajustes" aria-label="Ajustes"><svg class="i" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></button></div>
 </header>
 <main id="vista"></main>
 <button id="fab" class="fab" aria-label="Cargar movimiento">+</button>
 <nav class="nav">
-  <button data-v="inicio" class="act"><span>◉</span>Inicio</button>
-  <button data-v="calendario"><span>▦</span>Calendario</button>
-  <button data-v="movimientos"><span>≡</span>Movimientos</button>
-  <button data-v="tarjetas"><span>▭</span>Tarjetas</button>
-  <button data-v="ajustes"><span>⚙</span>Ajustes</button>
+  <button data-v="inicio" class="act"><span><svg class="i" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/></svg></span>Inicio</button>
+  <button data-v="movimientos"><span><svg class="i" viewBox="0 0 24 24"><path d="M7 20V5M3.5 8.500L7 5l3.500 3.500M17 4v15M13.500 15.500L17 19l3.500-3.500"/></svg></span>Movimientos</button>
+  <button data-v="debi"><span><svg class="i" viewBox="0 0 24 24"><path d="M12 20s-8-4.800-8-10.500A4.500 4.500 0 0 1 12 7a4.500 4.500 0 0 1 8 2.500C20 15.200 12 20 12 20z"/></svg></span>Debi</button>
+  <button data-v="tarjetas"><span><svg class="i" viewBox="0 0 24 24"><rect x="3" y="5.500" width="18" height="13" rx="2.500"/><path d="M3 10h18M7 15h3"/></svg></span>Tarjetas</button>
+  <button data-v="calendario"><span><svg class="i" viewBox="0 0 24 24"><rect x="4" y="5.500" width="16" height="14.500" rx="2.500"/><path d="M4 10.500h16M8.500 3v4M15.500 3v4"/></svg></span>Calendario</button>
 </nav>
 <div id="modal" class="modal" hidden><div class="hoja" id="hoja"></div></div>
 <div id="toast" class="toast" hidden></div>
