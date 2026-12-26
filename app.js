@@ -216,10 +216,39 @@ function ocurrencias(r, a, b) {
   }
   return out;
 }
+/* Gastos de la casa: monto real de cada mes y alquiler con aumento por IPC.
+   r.reales = { 'AAAA-MM': { monto, extra, fuente } } → lo que vino en la factura o el resumen de ese mes.
+   r.base   = alquiler sin descontar las expensas extraordinarias; r.tramos = [{ desde: 'AAAA-MM', ipc: ['AAAA-MM', …] }].
+   config.ipc = { 'AAAA-MM': % }. Si falta un mes, usa la inflación estimada de Ajustes. */
+const ipcFaltante = (r, k) => (r.tramos || []).filter(t => t.desde <= k).flatMap(t => t.ipc).filter(m => S.config.ipc?.[m] == null);
+const conIPC = (r, k) => (r.tramos || []).filter(t => t.desde <= k).flatMap(t => t.ipc).reduce((a, m) => a * (1 + (S.config.ipc?.[m] ?? S.config.inflacion ?? 0) / 100), r.base);
+const recExpensas = () => S.recs.find(x => x.extra != null);
+function extraordinarias(k) { // las del mes; si no llegó la liquidación, las últimas conocidas
+  const e = recExpensas(); if (!e) return 0;
+  const ult = Object.keys(e.reales || {}).filter(m => m <= k && e.reales[m].extra != null).sort().pop();
+  return ult ? e.reales[ult].extra : e.extra;
+}
+// ¿El monto de ese mes es real o estimado?
+function estadoRec(r, f, mov) {
+  const k = claveMes(f), real = r.reales?.[k];
+  if (real) return { ok: true, txt: real.fuente || 'cargado a mano' };
+  if (mov) return { ok: true, txt: 'pagado' };
+  if (r.base) {
+    const faltan = ipcFaltante(r, k);
+    if (faltan.length) return { ok: false, txt: `falta el IPC de ${faltan.map(m => MESES[Number(m.slice(5)) - 1]).join(' y ')}` };
+    const e = recExpensas();
+    return e && !e.reales?.[k] ? { ok: false, txt: 'falta la liquidación de expensas' } : { ok: true, txt: 'según contrato' };
+  }
+  return { ok: false, txt: r.tarjeta ? 'falta verlo en el resumen' : 'último monto conocido' };
+}
 function montoRec(r, fecha) {
+  const kr = claveMes(fecha);
+  if (r.reales?.[kr]) return r.reales[kr].monto;
+  if (r.base) return conIPC(r, kr) - extraordinarias(kr);
   let m = r.monto;
   if (r.tipo === 'gasto' && r.ajusta !== false && S.config.inflacion) {
-    const n = Math.max(0, Math.floor(diasEntre(hoy(), fecha) / 30.4)); // meses completos desde hoy
+    // Casa: el mes que se le pide a Debi va con el último monto conocido; la inflación corre desde el siguiente.
+    const n = Math.max(0, esCasa(r) ? mesesEntre(mesAPedir(), kr) : Math.floor(diasEntre(hoy(), fecha) / 30.4)); // meses completos desde hoy
     m = m * Math.pow(1 + S.config.inflacion / 100, n);
   }
   return m;
@@ -322,16 +351,22 @@ function efectoTricount(m) {
   return m.pagoNovia ? -n * parteMia(m) : n * (1 - (m.miParte ?? .5));
 }
 const saldoTricount = () => (S.config.tricount?.saldo || 0) + movsTricount().reduce((a, m) => a + efectoTricount(m), 0);
+// Desde este mes, la diferencia que queda pasa sola al siguiente. La de un mes anterior pasa solo si se toca "Sumarlo".
+const CASA_NUEVA = '2027-01';
 function liquidacion(k) {
   const h = hoy(), [y, mm] = k.split('-').map(Number), fin = `${k}-${pad(diasDelMes(y, mm))}`;
   const casa = [], mias = [], suyas = [], vtos = [];
   for (const r of S.recs) {
     if (!esCasa(r)) continue;
-    const f = ocurrencias(r, `${k}-01`, fin)[0]; if (!f) continue;
-    const mov = S.movs.find(m => m.id === S.hechos[claveHecho(r, f)]);
-    const total = mov ? enPesos(mov.monto, mov.moneda) : enPesos(montoRec(r, f), r.moneda);
-    casa.push({ desc: r.nombre, total, parte: total * (1 - (r.miParte ?? .5)), rec: r, mov });
+    for (const f of ocurrencias(r, `${k}-01`, fin).slice(0, 1)) {
+      const mov = S.movs.find(m => m.id === S.hechos[claveHecho(r, f)]);
+      const total = mov && !r.reales?.[claveMes(f)] ? enPesos(mov.monto, mov.moneda) : enPesos(montoRec(r, f), r.moneda);
+      casa.push({ desc: r.nombre, total, parte: total * (1 - (r.miParte ?? .5)), rec: r, mov, f, est: estadoRec(r, f, mov) });
+    }
   }
+  // Diferencia del mes anterior: pasa cuando ya se pagó ese mes y pasó la fecha de pago
+  const ant = sumarMeses(k, -1), cierra = m => fechaEnMes(m, S.config.casaDia || 4);
+  const LA = k >= CASA_NUEVA && h > cierra(ant) ? liquidacion(ant) : null, ajuste = LA?.traslada ? LA.diferencia : 0;
   for (const t of S.tarjetas) for (const kk of [sumarMeses(k, -1), k]) {
     const vto = ciclo(t, kk).vto; if (claveMes(vto) !== k) continue;
     for (const x of cargosResumen(t, kk)) {
@@ -349,12 +384,13 @@ function liquidacion(k) {
     suyas.push({ desc: m.nota || m.cat, cuota: n > 1 ? `${i + 1}/${n}` : '', total, parte: total * parteMia(m), mov: m });
   }
   const suma = l => l.reduce((a, x) => a + x.parte, 0);
-  const neto = suma(casa) + suma(mias) - suma(suyas);
+  const neto = suma(casa) + suma(mias) - suma(suyas) + ajuste;
   const pagado = S.movs.filter(m => m.novia === 'casa' && m.mesCasa === k).reduce((a, m) => a + (m.tipo === 'ingreso' ? 1 : -1) * m.monto, 0);
   const cerrado = !!S.cobros['casa|' + k];
   let fecha = fechaEnMes(k, S.config.casaDia || 4);
   if (fecha < h) fecha = vtos.filter(v => v >= h).sort().pop() || h;
-  return { k, casa, mias, suyas, tCasa: suma(casa), tMias: suma(mias), tSuyas: suma(suyas), neto, pagado, cerrado, falta: cerrado ? 0 : neto - pagado, fecha };
+  const diferencia = neto - pagado, traslada = !cerrado && Math.abs(pagado) >= 1 && (k >= CASA_NUEVA || !!S.cobros['casaPasa|' + k]) && h > cierra(k);
+  return { k, casa, mias, suyas, tCasa: suma(casa), tMias: suma(mias), tSuyas: suma(suyas), ajuste, neto, pagado, cerrado, diferencia, traslada, falta: cerrado || traslada ? 0 : diferencia, fecha };
 }
 /* Deudas: se descuentan con los pagos que tengan su deudaId. Con "fecha" entran en la proyección (en una o más cuotas). */
 const pagadoDeuda = d => S.movs.filter(m => m.deudaId === d.id).reduce((a, m) => a + (m.montoDeuda ?? m.monto), 0);
@@ -514,7 +550,7 @@ function sugerencias() {
   for (const e of ev.filter(e => e.tipo === 'cobro' && e.atrasado)) add('ambar', `<b>Cobrá ${$$(e.monto)}</b>: ${esc(e.desc)}. Lo esperabas para el ${fFecha(e.fechaReal)}.`, 'Cobrado', e.rec ? () => marcarPagado(e) : () => modalPagarDeuda(e.deuda));
   for (const k of [claveMes(h), sumarMeses(claveMes(h), 1)]) {
     const L = liquidacion(k);
-    if (S.config.parejaReintegra && L.falta > 1000 && L.fecha <= addDias(h, 7)) add('ambar', `<b>Pedile a Debi ${$$(L.falta)}</b> de casa y cuotas de ${MESES[Number(k.slice(5)) - 1]}, para el ${fCorta(L.fecha)}.`, 'Ver', () => { vista = 'debi'; sub.debi = 'casa'; casaMes = k; render(); window.scrollTo(0, 0); });
+    if (S.config.parejaReintegra && L.falta > 1000 && L.fecha <= addDias(h, 10)) add('ambar', `<b>Pedile a Debi ${$$(L.falta)}</b> de casa y cuotas de ${MESES[Number(k.slice(5)) - 1]}, para el ${fCorta(L.fecha)}.`, 'Ver', () => { vista = 'debi'; sub.debi = 'casa'; casaMes = k; render(); window.scrollTo(0, 0); });
   }
   // Tarjetas: cierres cercanos y resúmenes sin cargar
   for (const t of S.tarjetas) for (const k of [sumarMeses(claveMes(h), -1), claveMes(h)]) {
@@ -557,6 +593,7 @@ function marcarPagado(ev) {
     ],
     ok: v => {
       const m = nuevoMov({ tipo: r.tipo === 'ingreso' ? 'ingreso' : 'gasto', fecha: v.fecha, monto: numero(v.monto), moneda: r.moneda || 'ARS', cat: r.cat, origen: r.origen, cuenta: v.cuenta, nota: r.nombre, quien: r.quien, miParte: r.miParte, recId: r.id });
+      if (esCasa(r) && !r.base) r.monto = m.monto; // el próximo mes se estima con lo último que se pagó
       S.hechos[claveHecho(r, ev.fechaReal)] = m.id; guardar(); render(); toast('Marcado como pagado');
     }
   });
@@ -908,8 +945,35 @@ function pMovimientos() {
 }
 
 /* --- Debi (casa y cuotas, Tricount) y deudas --- */
-let casaMes = claveMes(hoy());
-const filaParte = (x, signo = 1) => `<div class="fila click" ${acc(() => x.mov ? editarMov(x.mov) : editarRec(x.rec))}><div class="izq"><div class="t">${esc(x.desc)}${x.cuota ? `<span class="tag">${x.cuota}</span>` : ''}</div><div class="d">Total ${$$(x.total)}${x.tarjeta ? ' · ' + esc(x.tarjeta) : ''}</div></div><div class="num ${signo < 0 ? 'neg' : ''}">${$$(signo * x.parte)}</div></div>`;
+// Mes que hay que pedirle a Debi: hasta el día de pago (casaDia) es el actual; después, el que viene.
+const mesAPedir = () => Number(hoy().slice(8)) <= (S.config.casaDia || 4) ? claveMes(hoy()) : sumarMeses(claveMes(hoy()), 1);
+let casaMes = mesAPedir();
+// Tarjetas que vencen en el mes k y todavía no cerraron: ahí pueden sumarse compras nuevas.
+function tarjetasAbiertas(k) {
+  const out = [];
+  for (const t of S.tarjetas) for (const kk of [sumarMeses(k, -1), k]) { const c = ciclo(t, kk); if (claveMes(c.vto) === k && c.cierre >= hoy()) out.push(`${t.nombre} (cierra el ${fCorta(c.cierre)})`); }
+  return out;
+}
+const filaParte = (x, signo = 1) => `<div class="fila click" ${acc(() => x.rec ? modalReal(x) : editarMov(x.mov))}><div class="izq"><div class="t">${esc(x.desc)}${x.cuota ? `<span class="tag">${x.cuota}</span>` : ''}${x.est ? `<span class="tag ${x.est.ok ? '' : 'ambar'}">${x.est.ok ? 'confirmado' : 'estimado'}</span>` : ''}</div><div class="d">Total ${$$(x.total)}${x.tarjeta ? ' · ' + esc(x.tarjeta) : ''}${x.est ? ' · ' + esc(x.est.txt) : ''}</div></div><div class="num ${signo < 0 ? 'neg' : ''}">${$$(signo * x.parte)}</div></div>`;
+// Cargar el monto real de un gasto de la casa en un mes (factura, liquidación o resumen)
+function modalReal(x) {
+  const r = x.rec, k = claveMes(x.f), usd = r.moneda === 'USD', actual = r.reales?.[k]?.monto ?? (x.mov ? x.mov.monto : montoRec(r, x.f));
+  formulario({
+    titulo: `${r.nombre}, ${fMes(k)}`,
+    campos: [
+      { k: 'monto', l: `Monto real (total${usd ? ', en dólares' : ''})`, tipo: usd ? 'text' : 'monto', v: Math.round(actual * 100) / 100, ayuda: x.est.ok ? `Hoy figura confirmado: ${x.est.txt}.` : `Hoy es un estimado: ${x.est.txt}.` },
+      ...(r.extra != null ? [{ k: 'extra', l: 'De ese total, expensas extraordinarias', tipo: 'monto', v: extraordinarias(k), ayuda: 'Se descuentan solas del alquiler de este mes.' }] : [])
+    ],
+    extra: `<div class="btns"><button class="btn chico sec" type="button" ${acc(() => editarRec(r))}>Editar el gasto fijo</button>${x.mov ? `<button class="btn chico sec" type="button" ${acc(() => editarMov(x.mov))}>Ver el pago</button>` : ''}${r.reales?.[k] ? `<button class="btn chico sec" type="button" ${acc(() => { delete r.reales[k]; guardar(); cerrar(); render(); })}>Volver a estimado</button>` : ''}</div>`,
+    ok: v => {
+      const monto = usd ? Number(String(v.monto).replace(',', '.')) || 0 : numero(v.monto); if (!monto) { toast('Falta el monto'); return false; }
+      r.reales = { ...(r.reales || {}), [k]: { monto, ...(r.extra != null ? { extra: numero(v.extra) } : {}), fuente: 'cargado a mano' } };
+      if (!r.base && k === Object.keys(r.reales).sort().pop()) r.monto = monto;
+      if (r.extra != null) r.extra = extraordinarias(k);
+      guardar(); toast('Monto confirmado');
+    }
+  });
+}
 function pDebi() {
   return subTabs('debi', [['casa', 'Casa y cuotas'], ['tricount', 'Tricount'], ['deudas', 'Deudas']]) + ({ casa: pCasa, tricount: pTricount, deudas: pDeudas })[sub.debi]();
 }
@@ -917,11 +981,21 @@ function pCasa() {
   const L = liquidacion(casaMes), mover = n => acc(() => { casaMes = sumarMeses(casaMes, n); render(); });
   const listo = Math.abs(L.falta) < 1, mes = MESES[Number(casaMes.slice(5)) - 1];
   const bloque = (titulo, lista, total, signo = 1) => lista.length ? `<div class="card"><h2>${titulo}<span class="acc num">${$$(signo * total)}</span></h2>${lista.map(x => filaParte(x, signo)).join('')}</div>` : '';
-  return `<div class="card hero"><div class="cal-cab"><button class="btn sec chico" aria-label="Mes anterior" ${mover(-1)}>‹</button><b>${fMes(casaMes)}</b><button class="btn sec chico" aria-label="Mes siguiente" ${mover(1)}>›</button></div>
-    <div class="sub">${listo ? `${mes[0].toUpperCase() + mes.slice(1)} está saldado` : L.falta > 0 ? 'Debi te tiene que pasar' : 'Le tenés que pasar a Debi'}</div>
+  const pedir = casaMes === mesAPedir(), st = saldoTricount(), abiertas = tarjetasAbiertas(casaMes);
+  // Si el mes anterior quedó con diferencia, avisa para no perderla
+  const ant = sumarMeses(casaMes, -1), LA = pedir ? liquidacion(ant) : null;
+  const avisoAnt = LA && Math.abs(LA.falta) >= 1000 ? `<div class="aviso ambar"><span><b>En ${fMes(ant)} quedaron ${$$(Math.abs(LA.falta))} sin saldar</b> (${LA.falta > 0 ? 'a tu favor' : 'a favor de Debi'}). No está sumado acá.</span>${Math.abs(LA.pagado) >= 1 && casaMes >= CASA_NUEVA ? `<button class="btn chico" ${acc(() => { S.cobros['casaPasa|' + ant] = hoy(); guardar(); render(); toast('Sumado como ajuste'); })}>Sumarlo</button>` : ''}<button class="btn chico sec" ${acc(() => { casaMes = ant; render(); })}>Ver</button></div>` : '';
+  const juntos = pedir && !listo && Math.abs(st) >= 1 ? `<tr><td>${st < 0 ? 'Menos lo que le debés de Tricount' : 'Más lo que te debe de Tricount'}</td><td class="r num ${st < 0 ? 'neg' : ''}">${$$(st)}</td></tr><tr><td><b>${L.falta + st >= 0 ? 'Total a pedirle' : 'Total a pasarle'}, todo junto</b></td><td class="r num"><b>${$$(Math.abs(L.falta + st))}</b></td></tr>` : '';
+  const cierre = pedir ? `<div class="sub" style="margin-top:8px">${abiertas.length ? `Todavía se pueden sumar compras en cuotas de: ${esc(abiertas.join(', '))}. Las otras tarjetas ya cerraron.` : 'Las tarjetas de este mes ya cerraron: no se suman más cuotas.'}</div>` : '';
+  const sinConf = L.casa.filter(x => !x.est.ok), info = [
+    sinConf.length && !L.cerrado ? `Falta confirmar: ${esc([...new Set(sinConf.map(x => x.desc.toLowerCase()))].join(', '))}. Si cambia después de que te pague, la diferencia pasa sola al mes siguiente.` : '',
+    L.traslada && Math.abs(L.diferencia) >= 1 ? `La diferencia de ${$$(Math.abs(L.diferencia))} ${L.diferencia > 0 ? 'a tu favor' : 'a favor de Debi'} pasó a ${fMes(sumarMeses(casaMes, 1))}.` : ''
+  ].filter(Boolean).map(t => `<div class="sub" style="margin-top:8px">${t}</div>`).join('');
+  return avisoAnt + `<div class="card hero"><div class="cal-cab"><button class="btn sec chico" aria-label="Mes anterior" ${mover(-1)}>‹</button><b>${fMes(casaMes)}</b><button class="btn sec chico" aria-label="Mes siguiente" ${mover(1)}>›</button></div>
+    <div class="sub">${listo ? `${mes[0].toUpperCase() + mes.slice(1)} está saldado` : L.falta > 0 ? `Debi te tiene que pasar${pedir ? ` antes del ${fCorta(fechaEnMes(casaMes, S.config.casaDia || 4))}` : ''}` : 'Le tenés que pasar a Debi'}</div>
     <div class="grande">${listo ? '$0' : $$(Math.abs(L.falta))}</div>
-    <table class="t" style="margin-top:10px"><tr><td>Su mitad de la casa</td><td class="r num">${$$(L.tCasa)}</td></tr><tr><td>Su mitad de tus cuotas</td><td class="r num">${$$(L.tMias)}</td></tr><tr><td>Tu mitad de las cuotas de ella</td><td class="r num neg">${$$(-L.tSuyas)}</td></tr><tr><td><b>Total del mes</b></td><td class="r num"><b>${$$(L.neto)}</b></td></tr>${L.pagado ? `<tr><td>Ya te pasó</td><td class="r num pos">${$$(-L.pagado)}</td></tr>` : ''}</table>
-    <div class="btns">${L.cerrado ? `<button class="btn sec" ${acc(() => { delete S.cobros['casa|' + casaMes]; guardar(); render(); })}>Reabrir el mes</button>` : listo ? '' : `<button class="btn" ${acc(() => modalSaldar('casa', L.falta, casaMes))}>Anotar pago</button><button class="btn sec" ${acc(() => { if (confirm('¿Dar el mes por saldado? La diferencia deja de contarse.')) { S.cobros['casa|' + casaMes] = hoy(); guardar(); render(); } })}>Dar por saldado</button>`}</div></div>`
+    <table class="t" style="margin-top:10px"><tr><td>Su mitad de la casa</td><td class="r num">${$$(L.tCasa)}</td></tr><tr><td>Su mitad de tus cuotas</td><td class="r num">${$$(L.tMias)}</td></tr><tr><td>Tu mitad de las cuotas de ella</td><td class="r num neg">${$$(-L.tSuyas)}</td></tr>${Math.abs(L.ajuste) >= 1 ? `<tr><td>Ajuste de ${MESES[Number(ant.slice(5)) - 1]}</td><td class="r num ${L.ajuste < 0 ? 'neg' : ''}">${$$(L.ajuste)}</td></tr>` : ''}<tr><td><b>Total del mes</b></td><td class="r num"><b>${$$(L.neto)}</b></td></tr>${L.pagado ? `<tr><td>Ya te pasó</td><td class="r num pos">${$$(-L.pagado)}</td></tr>` : ''}${juntos}</table>${info}${cierre}
+    <div class="btns">${L.traslada && Math.abs(L.diferencia) >= 1 ? `<button class="btn sec" ${acc(() => { if (confirm('¿Dar el mes por saldado? La diferencia deja de contarse.')) { S.cobros['casa|' + casaMes] = hoy(); guardar(); render(); } })}>Dar por saldado</button>` : L.cerrado ?`<button class="btn sec" ${acc(() => { delete S.cobros['casa|' + casaMes]; guardar(); render(); })}>Reabrir el mes</button>` : listo ? '' : `<button class="btn" ${acc(() => modalSaldar('casa', L.falta, casaMes, juntos ? st : 0))}>Anotar pago</button><button class="btn sec" ${acc(() => { if (confirm('¿Dar el mes por saldado? La diferencia deja de contarse.')) { S.cobros['casa|' + casaMes] = hoy(); guardar(); render(); } })}>Dar por saldado</button>`}</div></div>`
     + bloque('Casa · su mitad', L.casa, L.tCasa) + bloque('Tus cuotas · su mitad', L.mias, L.tMias) + bloque('Cuotas de ella · tu mitad', L.suyas, L.tSuyas, -1)
     + `<div class="ayuda">Tocá cualquier renglón para corregirlo. Para sumar una cuota que pagó ella: botón +, "Lo pagó Debi" y la cantidad de cuotas.</div>`;
 }
@@ -951,12 +1025,14 @@ function modalIgualarTricount() {
     ok: v => { S.config.tricount = { saldo: (v.sentido === 'debo' ? -1 : 1) * numero(v.monto), fecha: hoy(), ts: Date.now() }; guardar(); toast('Igualado'); }
   });
 }
-function modalSaldar(tipo, saldo, mes) {
+// conTri: saldo de Tricount que se compensa en el mismo pago (0 = no se ofrece)
+function modalSaldar(tipo, saldo, mes, conTri = 0) {
   formulario({
     titulo: tipo === 'casa' ? `Casa y cuotas de ${fMes(mes)}` : 'Saldar Tricount',
     campos: [
-      { k: 'dir', tipo: 'chips', v: saldo >= 0 ? 'entra' : 'sale', ops: [['entra', 'Debi me pasó'], ['sale', 'Yo le pasé']] },
-      { k: 'monto', l: 'Monto', tipo: 'monto', v: Math.round(Math.abs(saldo)) },
+      { k: 'dir', tipo: 'chips', v: saldo + conTri >= 0 ? 'entra' : 'sale', ops: [['entra', 'Debi me pasó'], ['sale', 'Yo le pasé']] },
+      { k: 'monto', l: 'Monto', tipo: 'monto', v: Math.round(Math.abs(saldo + conTri)), ayuda: conTri ? `Con Tricount incluido. Sin Tricount serían ${$$(Math.abs(saldo))}.` : '' },
+      ...(conTri ? [{ k: 'tri', tipo: 'check', l: '', txt: `Incluye saldar Tricount (${conTri < 0 ? 'le debías' : 'te debía'} ${$$(Math.abs(conTri))})`, v: true }] : []),
       { k: 'cuenta', l: 'Cuenta', tipo: 'select', v: S.cuentas[0]?.id, ops: S.cuentas.filter(c => c.moneda !== 'USD').map(c => [c.id, c.nombre]) },
       { k: 'fecha', l: 'Fecha', tipo: 'date', v: hoy() }
     ],
@@ -964,7 +1040,14 @@ function modalSaldar(tipo, saldo, mes) {
       const n = numero(v.monto); if (!n) { toast('Falta el monto'); return false; }
       const base = { fecha: v.fecha, monto: n, moneda: 'ARS', cuenta: v.cuenta, novia: tipo, nota: tipo === 'casa' ? `Debi: casa y cuotas de ${fMes(mes)}` : 'Debi: Tricount' };
       if (mes) base.mesCasa = mes;
-      nuevoMov(v.dir === 'entra' ? { ...base, tipo: 'ingreso', origen: 'Reintegro pareja' } : { ...base, tipo: 'transferencia', destino: null });
+      const anotar = (b, entra, monto) => { if (monto >= .01) nuevoMov(entra ? { ...b, monto, tipo: 'ingreso', origen: 'Reintegro pareja' } : { ...b, monto, tipo: 'transferencia', destino: null }); };
+      if (v.tri) { // un solo pago que cubre las dos cuentas: se anota por separado y en la cuenta entra la suma
+        const casa = (v.dir === 'entra' ? n : -n) - conTri, { mesCasa, ...resto } = base;
+        anotar(base, casa >= 0, Math.abs(casa));
+        anotar({ ...resto, novia: 'tricount', nota: 'Debi: Tricount, junto con casa y cuotas' }, conTri > 0, Math.abs(conTri));
+        toast('Anotado. Marcá el reembolso también en Tricount'); return;
+      }
+      anotar(base, v.dir === 'entra', n);
       toast('Listo, anotado');
     }
   });
@@ -1053,7 +1136,7 @@ function pAjustes() {
    ${S.tarjetas.map(t => `<div class="fila click" ${acc(() => editarTarjeta(t))}><div class="izq"><div class="t">${esc(t.nombre)}</div><div class="d">Cierre ~día ${t.cierreDia} · vence ~día ${t.vtoDia} · se paga desde ${esc(cuenta(t.cuentaPago)?.nombre || '—')}</div></div></div>`).join('') || '<div class="vacio">Sin tarjetas.</div>'}</div>`;
   if (sub.ajustes === 'fijos') return tabs + `
   <div class="card"><h2>Gastos e ingresos fijos <button class="btn chico sec acc" ${acc(() => editarRec())}>+ Agregar</button></h2>
-   ${S.recs.slice().sort((a, b) => (a.activo === false) - (b.activo === false) || a.nombre.localeCompare(b.nombre)).map(r => `<div class="fila click" ${acc(() => editarRec(r))} style="${r.activo === false ? 'opacity:.5' : ''}"><div class="izq"><div class="t">${esc(r.nombre)}${r.quien === 'mama' ? '<span class="tag mama">mamá</span>' : r.quien === 'pareja' ? '<span class="tag pareja">½ Debi</span>' : ''}</div><div class="d">${descFrec(r)} · ${esc(nombreMedio(r) || 'efectivo')}</div></div><div class="num ${r.tipo === 'ingreso' ? 'pos' : ''}">${r.moneda === 'USD' ? us(r.monto) : $$(r.monto)}</div></div>`).join('') || '<div class="vacio">Sin fijos.</div>'}</div>`;
+   ${S.recs.slice().sort((a, b) => (a.activo === false) - (b.activo === false) || a.nombre.localeCompare(b.nombre)).map(r => `<div class="fila click" ${acc(() => editarRec(r))} style="${r.activo === false ? 'opacity:.5' : ''}"><div class="izq"><div class="t">${esc(r.nombre)}${r.quien === 'mama' ? '<span class="tag mama">mamá</span>' : r.quien === 'pareja' ? '<span class="tag pareja">½ Debi</span>' : ''}</div><div class="d">${descFrec(r)} · ${esc(nombreMedio(r) || 'efectivo')}</div></div><div class="num ${r.tipo === 'ingreso' ? 'pos' : ''}">${r.moneda === 'USD' ? us(r.monto) : $$(r.base ? montoRec(r, hoy()) : r.monto)}</div></div>`).join('') || '<div class="vacio">Sin fijos.</div>'}</div>`;
   if (sub.ajustes === 'estimados') return tabs + `
   <div class="card"><h2>Ingresos estimados (variables) <button class="btn chico sec acc" ${acc(() => editarIngEst())}>+ Agregar</button></h2>
    <div class="ayuda" style="margin-bottom:6px">Lo que esperás cobrar por mes. La proyección usa el pesimista para los avisos.</div>
@@ -1144,7 +1227,8 @@ function editarMov(m, nuevo = false) {
         if (v.tipo === 'gasto' && !md.tarjeta) {
           const desde = addDias(datos.fecha, -4), hasta = addDias(datos.fecha, 4);
           for (const r of S.recs) {
-            if (r.tipo !== 'gasto' || r.tarjeta || r.activo === false || Math.abs(r.monto - monto) > Math.max(1, r.monto * 0.02)) continue;
+            const esperado = r.base ? montoRec(r, datos.fecha) : r.monto;
+            if (r.tipo !== 'gasto' || r.tarjeta || r.activo === false || Math.abs(esperado - monto) > Math.max(1, esperado * 0.02)) continue;
             const f = ocurrencias(r, desde, hasta).find(f => !S.hechos[claveHecho(r, f)]);
             if (f && confirm(`¿Esto es el pago de "${r.nombre}" del ${fFecha(f)}? Si tocás Aceptar, lo marco como pagado en lugar de cargar un gasto aparte.`)) {
               Object.assign(datos, { recId: r.id, cat: r.cat || datos.cat, quien: r.quien || datos.quien, miParte: r.miParte ?? datos.miParte });
@@ -1256,7 +1340,7 @@ function editarRec(r) {
     campos: [
       { k: 'tipo', tipo: 'chips', v: r.tipo, ops: [['gasto', 'Gasto'], ['ingreso', 'Ingreso']] },
       { k: 'nombre', l: 'Nombre', v: r.nombre },
-      { k: 'monto', l: 'Monto (total)', tipo: 'monto', v: r.monto },
+      { k: 'monto', l: r.base ? 'Monto base, sin aumento ni descuento de extraordinarias' : 'Monto (total)', tipo: 'monto', v: r.base ?? r.monto, ayuda: r.base ? 'El aumento por IPC y el descuento los calcula la app.' : '' },
       { k: 'moneda', tipo: 'chips', v: r.moneda || 'ARS', ops: [['ARS', 'Pesos'], ['USD', 'Dólares']] },
       { k: 'frec', l: 'Cada cuánto', tipo: 'select', v: r.frec, ops: [['mensual', 'Todos los meses'], ['semanal', 'Todas las semanas'], ['quincenal', 'Cada 15 días'], ['anual', 'Algunos meses del año'], ['unico', 'Una sola vez']] },
       { k: 'dia', l: 'Día del mes', tipo: 'number', v: r.dia, si: v => v.frec === 'mensual' || v.frec === 'anual' },
@@ -1277,6 +1361,7 @@ function editarRec(r) {
       if (!v.nombre.trim()) { toast('Poné un nombre'); return false; }
       const md = medioDe(v.medio);
       Object.assign(r, { tipo: v.tipo, nombre: v.nombre.trim(), monto: numero(v.monto), moneda: v.moneda, frec: v.frec, dia: Number(v.dia) || 1, dow: Number(v.dow), ancla: v.ancla, meses: (v.meses || []).map(Number), fecha: v.fecha, cuenta: md.cuenta, tarjeta: md.tarjeta, cuotas: md.tarjeta ? Math.max(1, Number(v.cuotas) || 1) : 1, cat: v.cat, origen: v.origen, quien: v.quien || null, miParte: v.quien === 'pareja' ? .5 : v.quien === 'mama' ? 0 : 1, ajusta: v.ajusta, hasta: v.hasta || null, activo: v.activo });
+      if (r.base) r.base = r.monto;
       if (nuevo) S.recs.push(r); guardar();
     },
     borrar: nuevo ? null : () => { S.recs = S.recs.filter(x => x.id !== r.id); guardar(); }
@@ -1374,7 +1459,7 @@ async function importarDe(archivo) {
 function borrarTodo() { if (confirm('¿Borrar todos los datos de este navegador? Si no bajaste una copia, se pierden.')) { S = estadoVacio(); guardar(); render(); } }
 
 /* ============ Arranque ============ */
-document.querySelectorAll('.nav button, #btn-ajustes').forEach(b => b.addEventListener('click', () => { vista = b.dataset.v; render(); window.scrollTo(0, 0); }));
+document.querySelectorAll('.nav button, #btn-ajustes').forEach(b => b.addEventListener('click', () => { vista = b.dataset.v; if (vista === 'debi') casaMes = mesAPedir(); render(); window.scrollTo(0, 0); }));
 $('#fab').addEventListener('click', () => { if (!S.cuentas.length) { toast('Primero cargá tus cuentas'); return; } nuevoMovimiento(); });
 render();
 sincronizar();
