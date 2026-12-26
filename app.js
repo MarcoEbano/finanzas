@@ -594,7 +594,7 @@ function pantallaBienvenida() {
 function pInicio() {
   const tabs = subTabs('inicio', [['hoy', 'Hoy'], ['proyeccion', 'Proyección'], ['metas', 'Metas'], ['gastos', 'Gastos']]);
   if (sub.inicio === 'proyeccion') return tabs + cardGrafico();
-  if (sub.inicio === 'metas') return tabs + cardMetas() + cardAuto() + cardRendimiento();
+  if (sub.inicio === 'metas') return tabs + cardPlan() + cardMetas() + cardAuto() + cardRendimiento();
   if (sub.inicio === 'gastos') return tabs + (cardCategorias() || '<div class="card"><div class="vacio">Todavía no hay gastos este mes.</div></div>');
   const liq = liquidezHoy(), lib = libreParaGastar(), avs = avisos();
   const sinSaldo = S.cuentas.some(c => !c.saldoTs);
@@ -604,6 +604,7 @@ function pInicio() {
    <div class="cuentas">${S.cuentas.filter(c => Math.abs(saldoCuenta(c)) >= .01 || c.tipo === 'efectivo').map(c => `<span>${esc(c.nombre)} <b class="num ${saldoCuenta(c) < 0 ? 'neg' : ''}">${c.moneda === 'USD' ? us(saldoCuenta(c)) : $$(saldoCuenta(c))}</b></span>`).join('')}</div></div>`;
   const htmlAviso = a => `<div class="aviso ${a.cls}"><span>${a.html}</span>${a.btn ? `<button class="btn chico sec" ${acc(a.act)}>${a.btn}</button>` : ''}</div>`;
   h += avs.filter(a => a.cls === 'rojo').map(htmlAviso).join(''); // lo urgente, arriba de todo
+  h += avisoPlan();
   h += cardAgenda();
   const otros = avs.filter(a => a.cls !== 'rojo');
   if (otros.length) {
@@ -687,6 +688,65 @@ function cardMetas() {
    ${s.turnos.length || s.listaTartas.length ? `<div class="d" style="margin-top:6px">${[...s.turnos.map(t => ({ f: t.fecha, txt: `${t.plataforma || 'Uber'} ${fHoras(t.horas)}${t.ganado ? ' · ' + $$(t.ganado) : ''}`, ed: () => modalTurno(t) })), ...s.listaTartas.map(t => ({ f: t.fecha, txt: `${t.cantidad} ${Number(t.cantidad) === 1 ? 'tarta' : 'tartas'}${t.nota ? ' · ' + t.nota : ''}`, ed: () => modalTartas(t) }))].sort((a, b) => a.f.localeCompare(b.f)).map(x => `<span class="tag" style="cursor:pointer;margin:2px 4px 2px 0" ${acc(x.ed)}>${DIAS[parse(x.f).getDay()].slice(0, 3)} ${esc(x.txt)}</span>`).join('')}</div>` : ''}
   </div>`;
 }
+/* --- Plan de manejo: cuántas horas por día hacen falta para llegar a los pagos ---
+   Los datos vienen de config.plan (los deja Claude con un "parche"):
+   { hasta, fin, inicial, inicialTxt, porHora, margen, pagos: [{f, d, m}], cobros: [{f, desde, hasta}], reparto: {fecha: horas} }
+   pagos: m positivo = entra, negativo = sale. porHora ya es neto de GNC y desgaste. reparto: peso de cada día. */
+function calcularPlan() {
+  const p = S.config.plan; if (!p || !p.pagos || !p.porHora || hoy() > p.fin) return null;
+  const h = hoy(), costo = S.config.costoHoraAuto || 0, margen = p.margen || 1;
+  const falta = Math.max(0, -(p.inicial + p.pagos.reduce((a, x) => a + x.m, 0)));
+  const desde = p.cobros[0].desde;
+  const turnos = S.turnos.filter(t => t.fecha >= desde && t.fecha <= p.hasta && t.plataforma !== 'Fletes');
+  const neto = l => l.reduce((a, t) => a + (t.ganado || 0) - (t.horas || 0) * costo, 0);
+  const hechas = turnos.reduce((a, t) => a + (t.horas || 0), 0), juntado = neto(turnos);
+  const horas = Math.max(0, falta - juntado) / p.porHora * margen;
+  // Reparte lo que falta entre los días que quedan. Si hoy ya hay un turno cargado, hoy no cuenta.
+  const conTurno = new Set(turnos.map(t => t.fecha));
+  const quedan = Object.keys(p.reparto).sort().filter(f => f > h || (f === h && !conTurno.has(f)));
+  const peso = quedan.reduce((a, f) => a + p.reparto[f], 0);
+  const porDia = {}; for (const f of quedan) porDia[f] = peso ? horas * p.reparto[f] / peso : 0;
+  const cobros = p.cobros.map(c => {
+    const planH = quedan.filter(f => f >= c.desde && f <= c.hasta).reduce((a, f) => a + porDia[f], 0);
+    return { f: c.f, d: `Cabify, viajes del ${fCorta(c.desde)} al ${fCorta(c.hasta)}`, m: neto(turnos.filter(t => t.fecha >= c.desde && t.fecha <= c.hasta)) + planH / margen * p.porHora, cabify: true };
+  });
+  return { p, falta, turnos, hechas, juntado, horas, quedan, porDia, cobros };
+}
+const fHorasCuarto = h => fHoras(Math.max(1, Math.round(h * 4)) / 4); // redondea de a 15 minutos (mínimo 15)
+function avisoPlan() {
+  const x = calcularPlan(); if (!x || hoy() > x.p.hasta) return '';
+  const h = hoy(), hoyH = x.porDia[h], sig = x.quedan.find(f => f > h);
+  const txt = x.horas <= 0 ? '<b>Llegaste a la meta de manejo.</b> Lo que sumes ahora baja la Visa.'
+    : hoyH ? `<b>Hoy: ${fHorasCuarto(hoyH)} de Cabify.</b> En total faltan ${fHorasCuarto(x.horas)} hasta el ${fCorta(x.p.hasta)}.`
+      : sig ? `<b>Próxima salida: ${fDia(sig)}, ${fHorasCuarto(x.porDia[sig])}.</b> En total faltan ${fHorasCuarto(x.horas)} hasta el ${fCorta(x.p.hasta)}.`
+        : `<b>Quedaron ${fHorasCuarto(x.horas)} sin hacer.</b> Avisale a Claude para rehacer el plan.`;
+  return `<div class="aviso ${x.horas <= 0 ? 'verde' : 'azul'}"><span>${txt}</span><button class="btn chico sec" ${acc(() => { sub.inicio = 'metas'; render(); window.scrollTo(0, 0); })}>Ver plan</button></div>`;
+}
+function cardPlan() {
+  const x = calcularPlan(); if (!x) return '';
+  const { p } = x, h = hoy();
+  const dias = [...new Set([...Object.keys(p.reparto), ...x.turnos.map(t => t.fecha)])].sort();
+  const filaDia = f => {
+    const t = x.turnos.filter(t => t.fecha === f), hs = t.reduce((a, t) => a + (t.horas || 0), 0), g = t.reduce((a, t) => a + (t.ganado || 0), 0);
+    const plan = x.porDia[f];
+    const der = t.length ? `<b class="pos">${fHoras(hs)}</b>` : plan > 0 ? fHorasCuarto(plan) : '—';
+    return `<tr${f === h ? ' style="font-weight:600"' : ''}><td>${fDia(f)}</td><td class="r">${der}</td><td class="r num">${t.length ? $$(g) : plan > 0 ? '~' + $$(plan * (p.porHora + (S.config.costoHoraAuto || 0)) / (p.margen || 1)) : ''}</td></tr>`;
+  };
+  let s = p.inicial;
+  const movs = [...p.pagos, ...x.cobros].map((m, i) => ({ ...m, i })).sort((a, b) => a.f.localeCompare(b.f) || (b.m > 0) - (a.m > 0) || a.i - b.i);
+  const filas = movs.map(m => { s += m.m; return `<tr><td>${fCorta(m.f)}</td><td>${esc(m.d)}${m.cabify ? ' <span class="tag">según las horas</span>' : ''}</td><td class="r num ${m.m > 0 ? 'pos' : ''}">${m.m > 0 ? '+' : ''}${$$(m.m)}</td><td class="r num ${s < -1000 ? 'neg' : ''}">${$$(s)}</td></tr>`; }).join('');
+  return `<div class="card"><h2>Plan de manejo <span class="acc">hasta el ${fCorta(p.hasta)}</span></h2>
+   <div class="medio">${x.horas > 0 ? `Faltan ${fHorasCuarto(x.horas)}` : 'Meta cumplida'}</div>
+   <div class="sub">Juntaste ${$$(x.juntado)} de ${$$(x.falta)}, ya descontado el gasto del auto.</div>
+   ${barraMeta(Math.max(0, x.juntado), x.falta)}
+   <table class="t" style="margin-top:8px"><tr><th>Día</th><th class="r">Horas</th><th class="r">Ganado</th></tr>${dias.map(filaDia).join('')}</table>
+   <div class="btns"><button class="btn chico" ${acc(() => modalTurno())}>+ Turno</button></div>
+   <div class="ayuda">Si un día hacés más o menos, lo que falta se reparte solo entre los días que quedan. Calculado con ${$$(p.porHora)} netos por hora${p.margen > 1 ? ` y un ${Math.round((p.margen - 1) * 100)}% de horas de más, por las dudas` : ''}.</div></div>
+  <div class="card"><h2>Pagos y saldo del plan</h2>
+   <div class="sub">${esc(p.inicialTxt || 'Saldo inicial')}: ${$$(p.inicial)}</div>
+   <table class="t" style="margin-top:6px"><tr><th>Fecha</th><th>Qué</th><th class="r">Monto</th><th class="r">Queda</th></tr>${filas}</table>
+   <div class="ayuda">Es el plan, no lo que ya pagaste. Claude lo corrige en cada actualización.</div></div>`;
+}
 function cardRendimiento() {
   const tur = S.turnos.filter(t => t.horas > 0 && t.ganado > 0 && t.plataforma !== 'Fletes'); // los fletes son por encargo: no sirven para elegir días
   if (tur.length < 3) return '';
@@ -703,7 +763,7 @@ function cardRendimiento() {
    <div class="ayuda">Neto = por hora menos ${$$(costo)} de GNC y desgaste (se cambia en Ajustes). Cuantos más turnos cargues, más preciso.</div></div>`;
 }
 function modalTurno(t) {
-  const nuevo = !t; t = t || { fecha: hoy(), plataforma: 'Uber' };
+  const nuevo = !t; t = t || { fecha: hoy(), plataforma: 'Cabify' };
   formulario({
     titulo: nuevo ? 'Turno de auto' : 'Editar turno',
     campos: [
